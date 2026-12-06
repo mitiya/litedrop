@@ -12,6 +12,19 @@ For an Android app with a graphical interface and QR scanning, see [LiteDrop for
 
 The examples assume `litedrop` is on your PATH. To run it from the extracted directory, use `./litedrop` on Unix-like systems or `.\litedrop.exe` in Windows PowerShell. On Android, extract the archive into your home directory in a shell such as Termux and run `./litedrop`.
 
+### Install on Linux
+
+Download and run the [installer](install.sh) with `curl` and `sh`.
+
+```sh
+curl -fsSLo install-litedrop.sh https://raw.githubusercontent.com/mitiya/litedrop/main/install.sh &&
+    sh install-litedrop.sh
+```
+
+The installer selects the archive for your CPU from the latest release and verifies its SHA-256 checksum. It supports x86, x86-64, ARMv7, ARM64, and RISC-V 64. It installs to `~/.local/bin` without `sudo`. Run the installer again to update, or set `LITEDROP_BIN_DIR` to choose another directory.
+
+If `~/.local/bin` is outside your PATH, run `~/.local/bin/litedrop -h` or add that directory to your PATH.
+
 ## Send a file to another litedrop user
 
 ![The sender types litedrop -send photo.jpg. The receiver pastes the printed command with its sample token and presses Enter at the save prompt.](docs/litedrop-demo.gif)
@@ -165,3 +178,7 @@ Use Go 1.24.2 or newer.
 go test ./...
 go build -trimpath -buildvcs=false .
 ```
+
+## License
+
+litedrop is licensed under the [BSD Zero Clause License (0BSD)](LICENSE). Third-party dependencies are covered by their respective licenses. See `THIRD-PARTY-NOTICES.txt` in the release archives.
