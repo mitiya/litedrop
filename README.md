@@ -10,12 +10,12 @@ The examples assume `litedrop` is on your PATH. To run it from the extracted dir
 
 ## Send a file to another litedrop user
 
-![Two terminals show the send command being typed, the receive command with a sample token being copied and pasted, and photo.jpg downloading.](docs/litedrop-demo.gif)
+![The sender types litedrop -send photo.jpg. The receiver pastes the printed command with its sample token and presses Enter at the save prompt.](docs/litedrop-demo.gif)
 
 Start litedrop on the computer that has the file.
 
 ```sh
-litedrop -send "photo.jpg" -no-web
+litedrop -send photo.jpg
 ```
 
 When the short token is available, the sender prints both receive commands. The QR code encodes the short token shown in the second command. The output below uses example tokens.
