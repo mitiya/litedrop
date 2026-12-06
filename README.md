@@ -1,5 +1,7 @@
 # litedrop
 
+[![Release downloads](docs/release-downloads.svg)](https://github.com/mitiya/litedrop/releases)
+
 litedrop is a command-line utility for sending files and folders between computers. Share a short token for an encrypted litedrop-to-litedrop transfer with resume and SHA-256 verification. If the other person only has a browser, share a download link or open a temporary upload page.
 
 ## Install
