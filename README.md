@@ -1,32 +1,129 @@
 # litedrop
 
-Send files and directories between computers using a short token. Transfers between litedrop clients are encrypted, support resuming, and verify the received data with SHA-256. litedrop can use a direct connection, a reverse connection, or a relay.
+litedrop is a command-line utility for sending files and folders between computers. Share a short token for an encrypted litedrop-to-litedrop transfer with resume and SHA-256 verification. If the other person only has a browser, share a download link or open a temporary upload page.
 
 ## Install
 
-Download the archive for your operating system and CPU from [GitHub Releases](../../releases). Extract it and run `litedrop` (`litedrop.exe` on Windows). On Android, run the binary from a shell such as Termux. Each release comes with `SHA256SUMS.txt` for checking the downloads.
+Download the archive for your operating system and CPU from [GitHub Releases](https://github.com/mitiya/litedrop/releases). Releases include builds for Windows, Linux, macOS, FreeBSD, and Android, plus `SHA256SUMS.txt` to verify the archives.
 
-## Send and receive
+The examples assume `litedrop` is on your PATH. To run it from the extracted directory, use `./litedrop` on Unix-like systems or `.\litedrop.exe` in Windows PowerShell. On Android, extract the archive into your home directory in a shell such as Termux and run `./litedrop`.
 
-Run on the sender:
+## Send a file to another litedrop user
+
+Start litedrop on the computer that has the file.
 
 ```sh
-litedrop -send photo.jpg
+litedrop -send "photo.jpg" -no-web
 ```
 
-Run on the receiver with the token printed by the sender:
+Keep the sender running. On the receiving computer, replace `SHORT_TOKEN` with the short token printed by the sender.
 
 ```sh
 litedrop -recv SHORT_TOKEN
 ```
 
-Pass a directory to `-send` to send its contents. Use `-out` to choose where to save a transfer, `-mode` to select a connection mode, and `-debug` for diagnostics. Run `litedrop -h` for all options.
+Press Enter at the save prompt to use the original name. For unattended use, pass `-out "downloads/"` to save under the original name in that directory, or `-out "copy.jpg"` to choose a filename. A trailing slash tells litedrop to create the destination directory if needed.
 
-Where a port is reachable, the sender can also print a plain HTTP download link for browsers. Anyone with that link can download the data. Use `-no-web` to disable the HTTP server.
+The sender also prints a long token. Use it with `-recv` if short-token publishing or lookup through Nostr fails. On a LAN, the long token can be used with `-mode direct` when the receiver can reach the sender.
+
+## Send a folder or resume a transfer
+
+Send a project folder and write it into a backup directory on the other computer.
+
+```sh
+# Sender
+litedrop -send "project" -no-web
+
+# Receiver
+litedrop -recv SHORT_TOKEN -out "backups/"
+```
+
+The receiver creates `backups/project/` and writes the directory tree there as data arrives. If that tree already contains matching chunks, litedrop can reuse them.
+
+After an interruption, keep the partial data and the `.part.json` file. Run the receive command again with the same destination. For a single file, keep its `.part` file as well. If the sender has stopped, restart it with the same unchanged source and use the newly printed token.
+
+## Share a download link with a browser
+
+To share a file with a phone or an older computer on the same network, start the sender with a fixed HTTP port.
+
+```sh
+litedrop -send "report.pdf" -web 8080 -no-nat
+```
+
+Open the printed LAN URL in the recipient's browser or scan the web-link QR code. Keep the sender running until the download finishes.
+
+When you share a folder, the browser opens a file listing. Select individual files in the listing or use the printed **whole tree** URL to get a single uncompressed `.tar` archive. The HTTP server supports range requests, so a client such as `wget` can resume a file or archive download. Replace the sample URL with the file or archive URL printed by the sender.
+
+```sh
+wget -c --content-disposition "http://sender.example.net:8080/URL_TOKEN/"
+```
+
+Browser downloads work when the recipient can reach the sender's HTTP port. For access from another network, omit `-no-nat` to let litedrop request a port mapping. Reachability still depends on the router and firewall. If both peers can run litedrop, native relay mode is available when the HTTP port is unreachable.
+
+## Receive files from a browser
+
+On the computer that should receive the files, start an upload page. The example uses port 8080 and stores uploads in `incoming/`.
+
+```sh
+litedrop -upload -out "incoming/" -port 8080 -no-nat
+```
+
+Send the printed LAN URL to the person uploading files. They can open the form and select files, or use `curl` with the printed upload URL.
+
+```sh
+curl -F "file=@report.pdf" "http://receiver.example.net:8080/UPLOAD_TOKEN/"
+```
+
+Press Ctrl+C on the receiving computer to stop accepting uploads. Both browser modes use plain HTTP. Use them on a trusted network and share each link only with its intended recipients. Anyone who can reach the URL can use it to download or upload, depending on the mode.
+
+## Connect across different networks
+
+The receiver defaults to `-mode auto` and tries these paths in order.
+
+| Mode | Who connects |
+| --- | --- |
+| `direct` | The receiver connects to a reachable sender, commonly over a LAN. |
+| `reverse` | The sender connects back to the receiver when the receiver has a reachable address and Nostr signaling succeeds. |
+| `relay` | Both sides connect to a relay. litedrop can use the public Syncthing relay pool or a configured litedrop relay. |
+
+Seeing `direct mode failed` followed by `Trying reverse mode...` is the normal fallback sequence. The receiver prints `Transfer mode:` when it starts a transfer. To force a particular path while diagnosing a connection, pass `-mode direct`, `-mode reverse`, or `-mode relay` to the receiver.
+
+### Use your own relay
+
+Run the built-in relay on a host both peers can reach over TCP.
+
+```sh
+litedrop relay serve :9999
+```
+
+Point the sender at that host. Replace the example hostname with the relay's reachable address.
+
+```sh
+litedrop -send "backup.zip" -relay "relay.example.net:9999" -no-web
+```
+
+Use the printed token on the receiving computer. The token carries the relay address.
+
+```sh
+litedrop -recv SHORT_TOKEN -mode relay -out "downloads/"
+```
+
+## Options at a glance
+
+| Option | What it does |
+| --- | --- |
+| `-out PATH` | Sets the receive destination or the upload directory. |
+| `-port N` | Sets the listener port for native send or browser upload. Use `-web N` for the sender's browser download port. |
+| `-no-web` | Disables browser downloads while sending. Use it when you only need encrypted transfers between litedrop clients. |
+| `-no-nat` | Disables automatic router port mappings in send and upload modes. In send mode it also skips public Syncthing relay setup. |
+| `-idle N` | Closes a sender or upload server after an idle period of `N` seconds once it has seen activity. The default is to keep running. |
+| `-debug` | Shows diagnostic output, including the receiver's local SHA-256 verification progress. |
+
+Run `litedrop -h` for the full list of options.
 
 ## Build from source
 
-With Go 1.24.2 or newer:
+Use Go 1.24.2 or newer.
 
 ```sh
 go test ./...
