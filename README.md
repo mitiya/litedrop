@@ -6,6 +6,8 @@ litedrop is a command-line utility for sending files and folders between compute
 
 Download the archive for your operating system and CPU from [GitHub Releases](https://github.com/mitiya/litedrop/releases). Releases include builds for Windows, Linux, macOS, FreeBSD, and Android, plus `SHA256SUMS.txt` to verify the archives.
 
+For an Android app with a graphical interface and QR scanning, see [LiteDrop for Android](https://github.com/mitiya/litedrop-android) or [download the universal APK](https://github.com/mitiya/litedrop-android/releases/latest).
+
 The examples assume `litedrop` is on your PATH. To run it from the extracted directory, use `./litedrop` on Unix-like systems or `.\litedrop.exe` in Windows PowerShell. On Android, extract the archive into your home directory in a shell such as Termux and run `./litedrop`.
 
 ## Send a file to another litedrop user
