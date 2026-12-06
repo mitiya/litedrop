@@ -10,6 +10,8 @@ The examples assume `litedrop` is on your PATH. To run it from the extracted dir
 
 ## Send a file to another litedrop user
 
+![Two terminals show the send command being typed, the receive command with a sample token being copied and pasted, and photo.jpg downloading.](docs/litedrop-demo.gif)
+
 Start litedrop on the computer that has the file.
 
 ```sh
@@ -46,7 +48,7 @@ short token qr:
 waiting...
 ```
 
-Keep the sender running. On the receiving computer, replace `SHORT_TOKEN` with the short token printed by the sender.
+Keep the sender running. Copy the entire `litedrop -recv ...` line with the short token and paste it into the receiving computer's terminal. If you type the command yourself, replace `SHORT_TOKEN` with the printed token.
 
 ```sh
 litedrop -recv SHORT_TOKEN
