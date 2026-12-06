@@ -16,6 +16,36 @@ Start litedrop on the computer that has the file.
 litedrop -send "photo.jpg" -no-web
 ```
 
+When the short token is available, the sender prints both receive commands. The QR code encodes the short token shown in the second command. The output below uses example tokens.
+
+```text
+litedrop v0.6.21
+
+litedrop -recv LONG_TOKEN
+
+litedrop -recv 12345-67890-11111-22222
+short token qr:
+█████████████████████████████████
+█████████████████████████████████
+████ ▄▄▄▄▄ █  ▀ ▄█▀ ▄█ ▄▄▄▄▄ ████
+████ █   █ █▀▄▀█▀▄▄▄██ █   █ ████
+████ █▄▄▄█ ██▄▄▀█▄▀█▀█ █▄▄▄█ ████
+████▄▄▄▄▄▄▄█ █▄▀ ▀ ▀▄█▄▄▄▄▄▄▄████
+████ ▀  █▄▄▄█  ▀█▄▄▀▄▀▄█▀▄█  ████
+████▄▀ █  ▄█▀▀▄▄▄▀ ▀▄▄▄▀▄▀  █████
+█████▀▀ █▀▄▄ ▄▀▀█▀█▄▄█▄█ ▄██ ████
+████▀▄█▄ █▄▄█ ██ ▀▄▀▄ █▀█▀▀▄▄████
+█████████▄▄█▀▀█▄▀▀█  ▄▄▄ ██▄█████
+████ ▄▄▄▄▄ █ ▄▀▄ ███ █▄█ ▄▀█▀████
+████ █   █ █▀▀█▄  ▀ ▄▄ ▄▄▀▀█ ████
+████ █▄▄▄█ █▄  ▄▄▄███ ██▄ ▀▄▀████
+████▄▄▄▄▄▄▄█▄▄▄█▄█▄██▄▄███▄█▄████
+█████████████████████████████████
+▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
+
+waiting...
+```
+
 Keep the sender running. On the receiving computer, replace `SHORT_TOKEN` with the short token printed by the sender.
 
 ```sh
