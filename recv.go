@@ -9,16 +9,10 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
-	"sync"
 	"time"
 
-	gateway "github.com/jackpal/gateway"
-	natpmp "github.com/jackpal/go-nat-pmp"
 	"github.com/nbd-wtf/go-nostr"
-	synnat "github.com/syncthing/syncthing/lib/nat"
-	synupnp "github.com/syncthing/syncthing/lib/upnp"
 )
 
 // recvCmd runs the receiver workflow using parsed options.
@@ -44,11 +38,11 @@ func recvCmd(opts RecvOptions) {
 	if sess.NostrPubKey != "" {
 		recvControlSK = nostr.GeneratePrivateKey()
 	}
-	publishControl := func(phase string, addrs []string) {
+	publishControl := func(ctx context.Context, phase string, addrs []string) {
 		if recvControlSK == "" || sess.NostrPubKey == "" {
 			return
 		}
-		pubCtx, pubCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		pubCtx, pubCancel := context.WithTimeout(ctx, 15*time.Second)
 		defer pubCancel()
 		if err := nostrPublishResponse(pubCtx, recvControlSK, sess.NostrPubKey, sessionKey, addrs, phase, opts.Debug); err != nil && opts.Debug {
 			log.Printf("[nostr] publish control phase %s failed: %v", phase, err)
@@ -102,13 +96,13 @@ func recvCmd(opts RecvOptions) {
 		}
 	}
 
-	// Context for background NAT-mapping refresh; cancelled when recv returns.
-	mapRefreshCtx, mapRefreshCancel := context.WithCancel(context.Background())
-	defer mapRefreshCancel()
+	reverseCtx, stopReverse := context.WithCancel(context.Background())
+	defer stopReverse()
+	peerCtx, stopPeer := context.WithCancel(context.Background())
+	defer stopPeer()
 
 	// Show spinner while setting up
-	var spinStop func()
-	spinStop = startSpinner("connecting", nil)
+	spinStop := startSpinner("connecting", nil)
 
 	// --- Start everything in parallel ---
 
@@ -138,187 +132,65 @@ func recvCmd(opts RecvOptions) {
 		nostrCh <- nostrResult{}
 	}
 
-	// 2. Reverse listener (start immediately, NAT mapping in background)
+	// Reverse mapping runs independently of direct TCP and ICE.
 	var reverseConns chan net.Conn
 	var revLn net.Listener
-	type mappedAddr struct {
-		addr    string
-		release func()
-	}
-	mappedAddrsCh := make(chan []mappedAddr, 1)
-
-	if sess.NostrPubKey != "" {
-		var revErr error
+	if sess.NostrPubKey != "" && (opts.Mode == "" || opts.Mode == transferModeReverse) {
 		ensureFirewallRule(opts.Debug)
-		revLn, revErr = net.Listen("tcp", ":0")
-		if revErr == nil {
-			_, revPortStr, _ := net.SplitHostPort(revLn.Addr().String())
-			revPort, _ := strconv.Atoi(revPortStr)
-
-			// Start accepting connections immediately (before NAT mapping)
+		revLn, err = net.Listen("tcp", ":0")
+		if err == nil {
+			defer revLn.Close()
+			cleanup := make(chan func())
+			defer func() {
+				select {
+				case release := <-cleanup:
+					if release != nil {
+						release()
+					}
+				default:
+				}
+			}()
 			reverseConns = make(chan net.Conn, 32)
 			go func() {
+				defer close(reverseConns)
 				for {
 					c, err := revLn.Accept()
 					if err != nil {
 						return
 					}
-					if err := sendTokenLine(c, longToken); err != nil {
-						c.Close()
-						continue
-					}
-					tuneTCP(c)
-					sc, err := newSecureConn(c, c, sessionKey, false)
+					sc, err := clientStream(c, longToken, sessionKey)
 					if err != nil {
-						c.Close()
 						continue
 					}
 					select {
 					case reverseConns <- sc:
-						if opts.Debug {
-							log.Printf("[nostr] reverse connection from %s ready", c.RemoteAddr())
-						}
 					default:
 						sc.Close()
 					}
 				}
 			}()
-
-			// NAT-PMP + UPnP mapping in background
 			go func() {
-				revAddr := chooseAdvertisedAddr(revLn.Addr().String())
-				var addrs []mappedAddr
-				seen := map[string]struct{}{}
-				var addrMu sync.Mutex // protects seen and addrs across parallel goroutines
-				addUniqueAddr := func(a string, rel func()) {
-					addrMu.Lock()
-					defer addrMu.Unlock()
-					if _, ok := seen[a]; !ok {
-						seen[a] = struct{}{}
-						addrs = append(addrs, mappedAddr{a, rel})
+				primary := chooseAdvertisedAddr(revLn.Addr().String())
+				addresses, _, _ := gatherAltAddrs(primary, revLn, opts.Debug, true)
+				go publishControl(reverseCtx, "reverse_addrs", addresses)
+				maps, release := discoverPortMappings(revLn.Addr().(*net.TCPAddr).Port, opts.Debug, false)
+				if len(maps) > 0 && reverseCtx.Err() == nil {
+					for _, m := range maps {
+						addresses = append(addresses, m.Addr)
+					}
+					go publishControl(reverseCtx, "reverse_addrs", addresses)
+				}
+				select {
+				case cleanup <- release:
+				case <-reverseCtx.Done():
+					if release != nil {
+						release()
 					}
 				}
-
-				// Local addresses
-				addUniqueAddr(revAddr, nil)
-				if ifaces, err := net.Interfaces(); err == nil {
-					for _, iface := range ifaces {
-						if iface.Flags&net.FlagUp == 0 {
-							continue
-						}
-						ifAddrs, _ := iface.Addrs()
-						for _, a := range ifAddrs {
-							if ipnet, ok := a.(*net.IPNet); ok && !ipnet.IP.IsLoopback() && ipnet.IP.To4() != nil {
-								addUniqueAddr(net.JoinHostPort(ipnet.IP.String(), revPortStr), nil)
-							}
-						}
-					}
-				}
-
-				// NAT-PMP (parallel with UPnP)
-				var natWg sync.WaitGroup
-				natWg.Add(1)
-				go func() {
-					defer natWg.Done()
-					if gw, err := gateway.DiscoverGateway(); err == nil {
-						if opts.Debug {
-							log.Printf("[recv][natpmp] discovered gateway %s", gw.String())
-						}
-						client := natpmp.NewClientWithTimeout(gw, 3*time.Second)
-						if client != nil {
-							if opts.Debug {
-								log.Printf("[recv][natpmp] requesting mapping: internal=%d external=%d", revPort, revPort)
-							}
-							if res, err := client.AddPortMapping("tcp", revPort, revPort, 3600); err == nil {
-								if ext, err := client.GetExternalAddress(); err == nil {
-									externalIP := net.IP(ext.ExternalIPAddress[:]).String()
-									mapped := net.JoinHostPort(externalIP, strconv.Itoa(int(res.MappedExternalPort)))
-									addUniqueAddr(mapped, func() {
-										client.AddPortMapping("tcp", revPort, int(res.MappedExternalPort), 0)
-									})
-									go natpmpRefreshLoop(mapRefreshCtx, client, revPort, 3600)
-									if opts.Debug {
-										log.Printf("[recv][natpmp] mapped %s", mapped)
-									}
-								} else if opts.Debug {
-									log.Printf("[recv][natpmp] GetExternalAddress failed: %v", err)
-								}
-							} else if opts.Debug {
-								log.Printf("[recv][natpmp] AddPortMapping failed: %v", err)
-							}
-						}
-					} else if opts.Debug {
-						log.Printf("[recv][natpmp] gateway discovery failed: %v", err)
-					}
-				}()
-
-				// UPnP (parallel with NAT-PMP)
-				natWg.Add(1)
-				go func() {
-					defer natWg.Done()
-					upnpCtx, upnpCancel := context.WithTimeout(context.Background(), 10*time.Second)
-					if opts.Debug {
-						log.Printf("[recv][upnp] discovering IGDs (timeout 10s)")
-					}
-					upnpDevs := synupnp.Discover(upnpCtx, 0, 4*time.Second)
-					upnpCancel()
-					for _, dev := range upnpDevs {
-						if !dev.SupportsIPVersion(synnat.IPv4Only) {
-							continue
-						}
-						mapCtx, mapCancel := context.WithTimeout(context.Background(), 5*time.Second)
-						extPort, err := dev.AddPortMapping(mapCtx, synnat.TCP, revPort, revPort, "litedrop-recv", 3600*time.Second)
-						mapCancel()
-						if err != nil {
-							if opts.Debug {
-								log.Printf("[recv][upnp] AddPortMapping failed: %v", err)
-							}
-							continue
-						}
-						ipCtx, ipCancel := context.WithTimeout(context.Background(), 3*time.Second)
-						externalIP, err := dev.GetExternalIPv4Address(ipCtx)
-						ipCancel()
-						if err != nil || externalIP == nil || externalIP.IsUnspecified() {
-							if opts.Debug {
-								log.Printf("[recv][upnp] GetExternalIPv4Address failed: %v", err)
-							}
-							continue
-						}
-						m := net.JoinHostPort(externalIP.String(), strconv.Itoa(extPort))
-						go upnpRefreshLoop(mapRefreshCtx, dev, revPort, 3600*time.Second)
-						addUniqueAddr(m, func(d synnat.Device, ep int) func() {
-							return func() {
-								releaseCtx, releaseCancel := context.WithTimeout(context.Background(), 5*time.Second)
-								defer releaseCancel()
-								if deleter, ok := d.(interface {
-									DeletePortMapping(context.Context, synnat.Protocol, int) error
-								}); ok {
-									deleter.DeletePortMapping(releaseCtx, synnat.TCP, ep)
-								} else {
-									d.AddPortMapping(releaseCtx, synnat.TCP, revPort, ep, "litedrop-clear", 0)
-								}
-							}
-						}(dev, extPort))
-						if opts.Debug {
-							log.Printf("[recv][upnp] mapped %s via %s", m, dev.ID())
-						}
-					}
-					if len(upnpDevs) == 0 && opts.Debug {
-						log.Printf("[recv][upnp] no devices discovered")
-					}
-				}()
-
-				natWg.Wait()
-				mappedAddrsCh <- addrs
 			}()
-		} else {
-			if opts.Debug {
-				log.Printf("[nostr] failed to start reverse listener: %v", revErr)
-			}
-			mappedAddrsCh <- nil
+		} else if opts.Debug {
+			log.Printf("[reverse] %v", err)
 		}
-	} else {
-		mappedAddrsCh <- nil
 	}
 
 	// 4. Collect Nostr results (non-blocking — should already be done by now)
@@ -355,124 +227,172 @@ func recvCmd(opts RecvOptions) {
 		}
 	}
 
-	// 5. Wait reverse mapped addresses (needed if we switch to reverse mode)
-	var cleanupMappedAddrs []mappedAddr
-	select {
-	case cleanupMappedAddrs = <-mappedAddrsCh:
-	case <-time.After(12 * time.Second):
-		if opts.Debug {
-			log.Printf("[recv] reverse mapped addresses not ready after 12s")
-		}
-	}
-
-	// Defer cleanup of NAT mappings and reverse listener
-	defer func() {
-		if revLn != nil {
-			revLn.Close()
-		}
-		for _, ma := range cleanupMappedAddrs {
-			if ma.release != nil {
-				ma.release()
-			}
-		}
-	}()
-
-	if spinStop != nil {
-		spinStop()
-	}
-
-	// tryMode checks that a mode actually reaches the sender's RANGE protocol
-	// (a bare TCP accept isn't enough: something else can accept and hang up)
-	// and tells the sender what's happening via Nostr.
-	tryMode := func(mode string) bool {
-		fmt.Printf("Trying %s mode...\n", mode)
-		stop := startSpinner("connecting", nil)
-		defer stop()
+	dialMode := func(mode string) (net.Conn, *bufio.Reader, error) {
 		switch mode {
 		case transferModeDirect:
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			c, _, err := connectDirectOnly(ctx, sess, longToken, true, opts.Debug)
-			cancel()
-			if err == nil {
-				var sc net.Conn
-				if sc, err = newSecureConn(c, c, sessionKey, false); err != nil {
-					c.Close()
-				} else {
-					err = probeRange(sc)
-				}
-			}
+			c, _, err := connectDirectOnly(context.Background(), sess, longToken, true, opts.Debug)
 			if err != nil {
-				if opts.Debug {
-					log.Printf("[recv] direct failed: %v", err)
-				}
-				publishControl("direct_fail", nil)
-				return false
+				return nil, nil, err
 			}
-			publishControl("direct_ok", nil)
-			return true
+			tuneTCP(c)
+			sec, err := newSecureConn(c, c, sessionKey, false)
+			if err != nil {
+				c.Close()
+				return nil, nil, err
+			}
+			return sec, bufio.NewReader(sec), nil
 		case transferModeReverse:
 			if reverseConns == nil {
-				return false
-			}
-			var revAddrs []string
-			for _, ma := range cleanupMappedAddrs {
-				revAddrs = append(revAddrs, ma.addr)
-			}
-			if len(revAddrs) > 0 {
-				if opts.Debug {
-					log.Printf("[nostr] listening for reverse connections on %v", revAddrs)
-				}
-				publishControl("reverse_addrs", revAddrs)
+				return nil, nil, fmt.Errorf("reverse mode selected but reverse channel is not available")
 			}
 			select {
 			case rc, ok := <-reverseConns:
-				if ok && probeRange(rc) == nil {
-					publishControl("reverse_ok", nil)
-					return true
+				if !ok {
+					return nil, nil, net.ErrClosed
 				}
-			case <-time.After(25 * time.Second):
-				if opts.Debug {
-					log.Printf("[recv] reverse wait timeout")
-				}
+				return rc, bufio.NewReader(rc), nil
+			case <-time.After(30 * time.Second):
+				return nil, nil, fmt.Errorf("timeout waiting reverse connection")
 			}
-			return false
+		case transferModeRelay:
+			if sess.Relay != "" || strings.HasPrefix(sess.Addr, "relay://") {
+				c, _, err := connectRelayOnly(context.Background(), sess, longToken, true, opts.Debug)
+				if err != nil {
+					return nil, nil, err
+				}
+				tuneTCP(c)
+				sec, err := newSecureConn(c, c, sessionKey, false)
+				if err != nil {
+					c.Close()
+					return nil, nil, err
+				}
+				return sec, bufio.NewReader(sec), nil
+			}
+			if len(sess.STRelays) > 0 && sess.STDeviceID != "" {
+				stCtx, stCancel := context.WithTimeout(context.Background(), 20*time.Second)
+				stConn, err := stReceiverConnect(stCtx, sess.STRelays, sess.STDeviceID, opts.Debug)
+				stCancel()
+				if err != nil {
+					return nil, nil, fmt.Errorf("relay mode failed: %w", err)
+				}
+				sec, err := clientStream(stConn, longToken, sessionKey)
+				if err != nil {
+					return nil, nil, err
+				}
+				return sec, bufio.NewReader(sec), nil
+			}
+			return nil, nil, fmt.Errorf("relay mode selected but no relay endpoints are available")
 		default:
-			publishControl("switch_relay", nil)
-			return true
+			return nil, nil, fmt.Errorf("unknown transfer mode: %s", mode)
 		}
 	}
 
-	modes := []string{transferModeDirect, transferModeReverse, transferModeRelay}
-	if opts.Mode != "" {
-		modes = []string{opts.Mode} // forced: no fallback, just retries
+	routeFor := func(mode string) *transferRoute {
+		return &transferRoute{mode, func() (net.Conn, *bufio.Reader, error) { return dialMode(mode) }}
 	}
-	const maxRecvRetries = 3
-	for mi, attempt := 0, 1; ; {
-		mode := modes[mi]
-		last := mi == len(modes)-1
-		if !tryMode(mode) && !last {
-			fmt.Printf("%s mode failed\n", mode)
-			mi++
-			continue
+	base := routeFor(opts.Mode)
+	var upgrade *directRoutes
+	if opts.Mode == "" {
+		base = routeFor(transferModeRelay)
+		if sess.Relay == "" && !strings.HasPrefix(sess.Addr, "relay://") && (len(sess.STRelays) == 0 || sess.STDeviceID == "") {
+			base = routeFor(transferModeDirect)
 		}
-		fmt.Printf("Transfer mode: %s\n", mode)
-		err := receiveChunksWithResume(sess, longToken, sessionKey, savePath, opts.Debug, reverseConns, nil, mode)
+		upgrade = new(directRoutes)
+		ready := make(chan struct{}, 1)
+		probe := func(route *transferRoute) {
+			c, _, err := route.dial()
+			if err == nil {
+				err = probeRange(c)
+			}
+			if err != nil {
+				if opts.Debug {
+					log.Printf("[recv] %s probe failed: %v", route.name, err)
+				}
+				return
+			}
+			if upgrade.offer(route) {
+				if route.name != transferModeReverse && revLn != nil {
+					stopReverse()
+					revLn.Close()
+					go func() {
+						for c := range reverseConns {
+							c.Close()
+						}
+					}()
+				}
+				if route.name == transferModeDirect || route.name == transferModeReverse {
+					stopPeer()
+				}
+				if opts.Debug {
+					log.Printf("[recv] verified direct path: %s", route.name)
+				}
+				select {
+				case ready <- struct{}{}:
+				default:
+				}
+			}
+		}
+		go probe(routeFor(transferModeDirect))
+		if reverseConns != nil {
+			go probe(routeFor(transferModeReverse))
+		}
+		if sess.NostrPubKey != "" {
+			startPeer(peerCtx, recvControlSK, sess.NostrPubKey, sessionKey, nil, opts.Debug, func(mode string, open func() (net.Conn, error)) {
+				probe(&transferRoute{mode, func() (net.Conn, *bufio.Reader, error) {
+					c, err := open()
+					if err != nil {
+						return nil, nil, err
+					}
+					sc, err := clientStream(c, longToken, sessionKey)
+					if err != nil {
+						return nil, nil, err
+					}
+					return sc, bufio.NewReader(sc), nil
+				}})
+			}, nil)
+		}
+		if upgrade.current() == nil {
+			select {
+			case <-ready:
+			case <-time.After(30 * time.Second):
+			}
+		}
+	}
+	spinStop()
+	for attempt := 1; ; attempt++ {
+		name := base.name
+		selected := upgrade.current()
+		if selected != nil {
+			name = selected.name
+		}
+		fmt.Printf("Transfer mode: %s\n", name)
+		err := receiveChunksWithResume(sess, savePath, opts.Debug, base, upgrade)
 		if err == nil {
-			break
+			return
 		}
-		if !last {
-			// Resume state is on disk, so the next mode continues where this one stopped.
-			fmt.Fprintf(os.Stderr, "\nreceive error in %s mode: %v — trying next mode\n", mode, err)
-			mi++
-			continue
+		if selected != nil {
+			upgrade.drop(selected)
 		}
-		if attempt >= maxRecvRetries {
+		if attempt >= 3 {
 			log.Fatalf("receive: %v (after %d attempts)", err, attempt)
 		}
-		fmt.Fprintf(os.Stderr, "\nreceive error: %v — retrying in 5s (attempt %d/%d)...\n", err, attempt, maxRecvRetries)
-		attempt++
+		fmt.Fprintf(os.Stderr, "\nreceive error: %v — retrying in 5s...\n", err)
 		time.Sleep(5 * time.Second)
 	}
+}
+
+func clientStream(c net.Conn, token string, key []byte) (net.Conn, error) {
+	tuneTCP(c)
+	if err := sendTokenLine(c, token); err != nil {
+		c.Close()
+		return nil, err
+	}
+	sc, err := newSecureConn(c, c, key, false)
+	if err != nil {
+		c.Close()
+		return nil, err
+	}
+	return sc, nil
 }
 
 // probeRange does a zero-length RANGE round-trip on a secure conn and closes it.

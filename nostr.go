@@ -40,11 +40,20 @@ func init() {
 
 // nostrSignalMsg is the encrypted content of a Nostr signaling event.
 type nostrSignalMsg struct {
-	Addrs      []string `json:"addrs,omitempty"`
-	Relay      string   `json:"relay,omitempty"`
-	STDeviceID string   `json:"st_id,omitempty"`
-	STRelays   []string `json:"st_relays,omitempty"`
-	Phase      string   `json:"phase,omitempty"`
+	ICE        *iceSignal `json:"ice,omitempty"`
+	Author     string     `json:"-"`
+	Addrs      []string   `json:"addrs,omitempty"`
+	Relay      string     `json:"relay,omitempty"`
+	STDeviceID string     `json:"st_id,omitempty"`
+	STRelays   []string   `json:"st_relays,omitempty"`
+	Phase      string     `json:"phase,omitempty"`
+}
+
+type iceSignal struct {
+	TCP        string `json:"tcp,omitempty"`
+	User       string
+	Password   string
+	Candidates []string
 }
 
 type nostrShortTokenMsg struct {
@@ -103,7 +112,7 @@ func nostrPublish(ctx context.Context, relays []string, ev nostr.Event, minOK in
 	if minOK < 1 {
 		minOK = 1
 	}
-	pool := nostr.NewSimplePool(ctx)
+	pool := newNostrPool(ctx)
 	pubCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	published := 0
@@ -164,7 +173,7 @@ func nostrPublishAddrs(ctx context.Context, sk string, sessionKey []byte, addrs 
 func nostrFetchAddrs(ctx context.Context, senderPubKey string, sessionKey []byte, debug bool) (*nostrSignalMsg, error) {
 	tag := sessionTag(sessionKey)
 
-	pool := nostr.NewSimplePool(ctx)
+	pool := newNostrPool(ctx)
 
 	filter := nostr.Filter{
 		Kinds:   []int{nostrEventKind},
@@ -198,13 +207,21 @@ func nostrFetchAddrs(ctx context.Context, senderPubKey string, sessionKey []byte
 // nostrPublishResponse publishes receiver's listen addresses as a response event.
 func nostrPublishResponse(ctx context.Context, sk string, senderPubKey string, sessionKey []byte, addrs []string, phase string, debug bool) error {
 	msg := nostrSignalMsg{Addrs: addrs, Phase: strings.TrimSpace(phase)}
+	return publishSignal(ctx, sk, senderPubKey, sessionKey, msg, debug)
+}
+
+func publishSignal(ctx context.Context, sk, peer string, sessionKey []byte, msg nostrSignalMsg, debug bool) error {
 	data, _ := json.Marshal(msg)
 	content, err := nostrEncrypt(sessionKey, data)
 	if err != nil {
 		return err
 	}
 
-	tag := sessionTag(sessionKey)
+	tag := sessionTag(sessionKey) + "-resp"
+	if msg.ICE != nil {
+		// Addressable events replace earlier events by the same author and tag.
+		tag = sessionTag(sessionKey) + "-ice-" + peer
+	}
 	pk, _ := nostr.GetPublicKey(sk)
 	expiration := fmt.Sprintf("%d", time.Now().Add(1*time.Hour).Unix())
 
@@ -213,8 +230,8 @@ func nostrPublishResponse(ctx context.Context, sk string, senderPubKey string, s
 		CreatedAt: nostr.Now(),
 		Kind:      nostrEventKind,
 		Tags: nostr.Tags{
-			nostr.Tag{"d", tag + "-resp"},
-			nostr.Tag{"p", senderPubKey},
+			nostr.Tag{"d", tag},
+			nostr.Tag{"p", peer},
 			nostr.Tag{"expiration", expiration},
 		},
 		Content: content,
@@ -239,12 +256,12 @@ func nostrSubscribeResponses(ctx context.Context, sk string, sessionKey []byte, 
 
 	go func() {
 		defer close(ch)
-		pool := nostr.NewSimplePool(ctx)
+		pool := newNostrPool(ctx)
 
 		filter := nostr.Filter{
 			Kinds: []int{nostrEventKind},
 			Tags: nostr.TagMap{
-				"d": []string{tag + "-resp"},
+				"d": []string{tag + "-resp", tag + "-ice-" + pk},
 				"p": []string{pk},
 			},
 		}
@@ -271,6 +288,7 @@ func nostrSubscribeResponses(ctx context.Context, sk string, sessionKey []byte, 
 				}
 				continue
 			}
+			msg.Author = re.Event.PubKey
 			select {
 			case ch <- msg:
 			case <-ctx.Done():
@@ -319,7 +337,7 @@ func nostrPublishShortToken(ctx context.Context, sk string, shortID string, shor
 
 // nostrResolveShortToken resolves a short ID into a long token using Nostr relays.
 func nostrResolveShortToken(ctx context.Context, shortID string, shortKey []byte, debug bool) (string, error) {
-	pool := nostr.NewSimplePool(ctx)
+	pool := newNostrPool(ctx)
 
 	filter := nostr.Filter{
 		Kinds: []int{nostrEventKind},

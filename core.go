@@ -336,7 +336,7 @@ type portMapping struct {
 	Note string
 }
 
-// discoverPortMappings asks the gateway for NAT-PMP and UPnP mappings of local
+// discoverPortMappings asks the gateway for PCP/NAT-PMP and UPnP mappings of local
 // port and returns the resulting outward addresses plus a release func that
 // removes them. Used for both the transfer port and the web port, so the two
 // never share a mapping.
@@ -353,32 +353,47 @@ func discoverPortMappings(port int, debug bool, noNAT bool) ([]portMapping, func
 		releases = append(releases, fn)
 	}
 
-	if gw, err := gateway.DiscoverGateway(); err == nil {
-		client := natpmp.NewClientWithTimeout(gw, 3*time.Second)
-		if client != nil {
-			if res, err := client.AddPortMapping("tcp", port, port, natpmp.RECOMMENDED_MAPPING_LIFETIME_SECONDS); err == nil {
-				if ext, err := client.GetExternalAddress(); err == nil {
-					externalIP := net.IP(ext.ExternalIPAddress[:]).String()
-					mapped := net.JoinHostPort(externalIP, strconv.Itoa(int(res.MappedExternalPort)))
-					maps = append(maps, portMapping{
-						Addr: mapped,
-						Via:  "nat-pmp",
-						Note: fmt.Sprintf("nat-pmp -> %s (lifetime %ds)", mapped, res.PortMappingLifetimeInSeconds),
-					})
-					addRelease(func() {
-						_, _ = client.AddPortMapping("tcp", port, int(res.MappedExternalPort), 0)
-					})
-					go natpmpRefreshLoop(context.Background(), client, port, natpmp.RECOMMENDED_MAPPING_LIFETIME_SECONDS)
+	ctx, cancel := context.WithCancel(context.Background())
+	var wg sync.WaitGroup
+	var gatewayMap portMapping
+	var gatewayRelease func()
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if gw, err := gateway.DiscoverGateway(); err == nil {
+			// PCP and NAT-PMP share a port and may refer to the same mapping.
+			if m, release, err := pcpMap(ctx, &net.UDPAddr{IP: gw, Port: 5351}, port, debug); err == nil {
+				gatewayMap, gatewayRelease = m, release
+				return
+			} else if debug {
+				log.Printf("[pcp] %v; trying NAT-PMP", err)
+			}
+			client := natpmp.NewClientWithTimeout(gw, 3*time.Second)
+			if client != nil {
+				if res, err := client.AddPortMapping("tcp", port, port, natpmp.RECOMMENDED_MAPPING_LIFETIME_SECONDS); err == nil {
+					if ext, err := client.GetExternalAddress(); err == nil {
+						externalIP := net.IP(ext.ExternalIPAddress[:]).String()
+						mapped := net.JoinHostPort(externalIP, strconv.Itoa(int(res.MappedExternalPort)))
+						gatewayMap = portMapping{
+							Addr: mapped,
+							Via:  "nat-pmp",
+							Note: fmt.Sprintf("nat-pmp -> %s (lifetime %ds)", mapped, res.PortMappingLifetimeInSeconds),
+						}
+						gatewayRelease = func() {
+							_, _ = client.AddPortMapping("tcp", port, int(res.MappedExternalPort), 0)
+						}
+						go natpmpRefreshLoop(ctx, client, port, natpmp.RECOMMENDED_MAPPING_LIFETIME_SECONDS)
+					}
 				}
 			}
 		}
-	}
 
+	}()
 	upnpCtx, upnpCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	devices := synupnp.Discover(upnpCtx, 0, 4*time.Second)
 	upnpCancel()
 	for _, dev := range devices {
-		if !dev.SupportsIPVersion(synnat.IPv4Only) {
+		if !supportsIPv4(dev) {
 			continue
 		}
 		mapCtx, mapCancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -388,7 +403,7 @@ func discoverPortMappings(port int, debug bool, noNAT bool) ([]portMapping, func
 			continue
 		}
 		ipCtx, ipCancel := context.WithTimeout(context.Background(), 3*time.Second)
-		externalIP, err := dev.GetExternalIPv4Address(ipCtx)
+		externalIP, err := externalIPv4(dev, ipCtx)
 		ipCancel()
 		if err != nil || externalIP == nil || externalIP.IsUnspecified() {
 			continue
@@ -399,7 +414,7 @@ func discoverPortMappings(port int, debug bool, noNAT bool) ([]portMapping, func
 			Via:  "upnp",
 			Note: fmt.Sprintf("upnp -> %s via %s", mapped, dev.ID()),
 		})
-		go upnpRefreshLoop(context.Background(), dev, port, 3600*time.Second)
+		go upnpRefreshLoop(ctx, dev, port, 3600*time.Second)
 		addRelease(func(d synnat.Device, externalPort int) func() {
 			return func() {
 				releaseCtx, releaseCancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -415,6 +430,11 @@ func discoverPortMappings(port int, debug bool, noNAT bool) ([]portMapping, func
 		}(dev, extPort))
 	}
 
+	wg.Wait()
+	if gatewayMap.Addr != "" {
+		maps = append(maps, gatewayMap)
+		addRelease(gatewayRelease)
+	}
 	if debug {
 		for _, m := range maps {
 			log.Printf("[nat] %s", m.Note)
@@ -439,6 +459,7 @@ func discoverPortMappings(port int, debug bool, noNAT bool) ([]portMapping, func
 	var release func()
 	if len(releases) > 0 {
 		release = func() {
+			cancel()
 			for i := len(releases) - 1; i >= 0; i-- {
 				func(fn func()) {
 					defer func() { _ = recover() }()
@@ -446,6 +467,8 @@ func discoverPortMappings(port int, debug bool, noNAT bool) ([]portMapping, func
 				}(releases[i])
 			}
 		}
+	} else {
+		cancel()
 	}
 	return maps, release
 }
@@ -577,11 +600,10 @@ func gatherAltAddrs(primaryAddr string, ln net.Listener, debug bool, noNAT bool)
 				if ip == nil || ip.IsLoopback() {
 					continue
 				}
-				ip4 := ip.To4()
-				if ip4 == nil {
+				if !ip.IsGlobalUnicast() || (ip.To4() == nil && ip.IsPrivate()) {
 					continue
 				}
-				addr := net.JoinHostPort(ip4.String(), portStr)
+				addr := net.JoinHostPort(ip.String(), portStr)
 				note := fmt.Sprintf("lan %s -> %s", iface.Name, addr)
 				addCandidate(addr, note)
 			}
@@ -1266,14 +1288,65 @@ const (
 	transferModeDirect  = "direct"
 	transferModeReverse = "reverse"
 	transferModeRelay   = "relay"
+	punchMode           = "TCP punch"
+	kcpMode             = "ICE/KCP"
 )
 
-func receiveChunksWithResume(sess Session, token string, sessionKey []byte, savePath string, debug bool, reverseConns <-chan net.Conn, spinStop func(), mode string) error {
-	if spinStop != nil {
-		spinStop()
+type transferRoute struct {
+	name string
+	dial func() (net.Conn, *bufio.Reader, error)
+}
+
+// A verified KCP path stays available if the simultaneous TCP open drops.
+type directRoutes struct {
+	mu       sync.Mutex
+	tcp, udp *transferRoute
+}
+
+func (r *directRoutes) current() *transferRoute {
+	if r == nil {
+		return nil
 	}
-	if mode == "" {
-		mode = transferModeDirect
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.tcp != nil {
+		return r.tcp
+	}
+	return r.udp
+}
+
+func (r *directRoutes) offer(route *transferRoute) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.tcp != nil && r.tcp.name != punchMode {
+		return false
+	}
+	if route.name == kcpMode {
+		r.udp = route
+		return r.tcp == nil
+	}
+	if r.tcp != nil || (r.udp != nil && route.name != punchMode) {
+		return false
+	}
+	r.tcp = route
+	return true
+}
+
+func (r *directRoutes) drop(route *transferRoute) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.udp == route {
+		r.udp = nil
+	}
+	if r.tcp == route {
+		r.tcp = nil
+	}
+}
+
+func receiveChunksWithResume(sess Session, savePath string, debug bool, base *transferRoute, upgrade *directRoutes) error {
+	mode := base.name
+	if selected := upgrade.current(); selected != nil {
+		mode = selected.name
 	}
 	if debug {
 		log.Printf("[recv] resume transfer start (%s mode)", mode)
@@ -1287,94 +1360,25 @@ func receiveChunksWithResume(sess Session, token string, sessionKey []byte, save
 	} else if sess.File.Size <= 256<<20 {
 		chunkSize = 4 << 20
 	}
-	getModeConn := func() (net.Conn, *bufio.Reader, error) {
-		switch mode {
-		case transferModeDirect:
-			c, _, err := connectDirectOnly(context.Background(), sess, token, true, debug)
-			if err != nil {
-				return nil, nil, err
-			}
-			tuneTCP(c)
-			sec, err := newSecureConn(c, c, sessionKey, false)
-			if err != nil {
-				c.Close()
-				return nil, nil, err
-			}
-			return sec, bufio.NewReader(sec), nil
-		case transferModeReverse:
-			if reverseConns == nil {
-				return nil, nil, fmt.Errorf("reverse mode selected but reverse channel is not available")
-			}
-			var latest net.Conn
-			drainUntil := time.NewTimer(200 * time.Millisecond)
-			draining := true
-			for draining {
-				select {
-				case rc, ok := <-reverseConns:
-					if !ok {
-						drainUntil.Stop()
-						if latest != nil {
-							return latest, bufio.NewReader(latest), nil
-						}
-						return nil, nil, fmt.Errorf("reverse channel closed")
-					}
-					if latest != nil {
-						latest.Close()
-					}
-					latest = rc
-				case <-drainUntil.C:
-					draining = false
-				}
-			}
-			if latest == nil {
-				select {
-				case rc, ok := <-reverseConns:
-					if !ok {
-						return nil, nil, fmt.Errorf("reverse channel closed")
-					}
-					latest = rc
-				case <-time.After(30 * time.Second):
-					return nil, nil, fmt.Errorf("timeout waiting reverse connection")
-				}
-			}
-			return latest, bufio.NewReader(latest), nil
-		case transferModeRelay:
-			if sess.Relay != "" || strings.HasPrefix(sess.Addr, "relay://") {
-				c, _, err := connectRelayOnly(context.Background(), sess, token, true, debug)
-				if err != nil {
-					return nil, nil, err
-				}
-				tuneTCP(c)
-				sec, err := newSecureConn(c, c, sessionKey, false)
-				if err != nil {
-					c.Close()
-					return nil, nil, err
-				}
-				return sec, bufio.NewReader(sec), nil
-			}
-			if len(sess.STRelays) > 0 && sess.STDeviceID != "" {
-				stCtx, stCancel := context.WithTimeout(context.Background(), 20*time.Second)
-				stConn, err := stReceiverConnect(stCtx, sess.STRelays, sess.STDeviceID, debug)
-				stCancel()
-				if err != nil {
-					return nil, nil, fmt.Errorf("relay mode failed: %w", err)
-				}
-				tuneTCP(stConn)
-				if err := sendTokenLine(stConn, token); err != nil {
-					stConn.Close()
-					return nil, nil, err
-				}
-				sec, err := newSecureConn(stConn, stConn, sessionKey, false)
-				if err != nil {
-					stConn.Close()
-					return nil, nil, err
-				}
-				return sec, bufio.NewReader(sec), nil
-			}
-			return nil, nil, fmt.Errorf("relay mode selected but no relay endpoints are available")
-		default:
-			return nil, nil, fmt.Errorf("unknown transfer mode: %s", mode)
+	currentRoute := func() *transferRoute {
+		if direct := upgrade.current(); direct != nil {
+			return direct
 		}
+		return base
+	}
+	failed := func(route *transferRoute) {
+		if upgrade != nil && route != base {
+			upgrade.drop(route)
+		}
+	}
+	getModeConn := func() (net.Conn, *bufio.Reader, error) {
+		route := currentRoute()
+		c, r, err := route.dial()
+		if err != nil && route != base {
+			failed(route)
+			return currentRoute().dial()
+		}
+		return c, r, err
 	}
 
 	// Directory transfer: fetch the manifest first — the chunk layout identity
@@ -1606,7 +1610,7 @@ func receiveChunksWithResume(sess Session, token string, sessionKey []byte, save
 		// uses a single connection because the relay server pairs only one
 		// waiter per session id at a time.
 		workers := 4
-		switch mode {
+		switch base.name {
 		case transferModeReverse:
 			workers = 6
 		case transferModeRelay:
@@ -1655,6 +1659,7 @@ func receiveChunksWithResume(sess Session, token string, sessionKey []byte, save
 			}
 			var sc net.Conn
 			var br *bufio.Reader
+			var route *transferRoute
 			closeConn := func() {
 				if sc != nil {
 					_, _ = fmt.Fprintf(sc, "DONE\n")
@@ -1665,6 +1670,9 @@ func receiveChunksWithResume(sess Session, token string, sessionKey []byte, save
 			defer closeConn()
 
 			for idx := range tasks {
+				if sc != nil && route != currentRoute() {
+					closeConn()
+				}
 				metaMu.Lock()
 				ck := meta.Chunks[idx]
 				metaMu.Unlock()
@@ -1673,9 +1681,11 @@ func receiveChunksWithResume(sess Session, token string, sessionKey []byte, save
 				done := false
 				for attempt := 0; attempt < maxChunkRetries && !done; attempt++ {
 					if sc == nil {
-						c, r, err := getModeConn()
+						route = currentRoute()
+						c, r, err := route.dial()
 						if err != nil {
 							lastErr = err
+							failed(route)
 							time.Sleep(time.Second)
 							continue
 						}
@@ -1685,6 +1695,7 @@ func receiveChunksWithResume(sess Session, token string, sessionKey []byte, save
 						same, err := verifyChunk(sc, br, local, ck)
 						if err != nil {
 							lastErr = err
+							failed(route)
 							sc.Close()
 							sc, br = nil, nil
 							continue
@@ -1698,6 +1709,7 @@ func receiveChunksWithResume(sess Session, token string, sessionKey []byte, save
 					}
 					if err := downloadChunk(sc, br, dst, ck); err != nil {
 						lastErr = err
+						failed(route)
 						sc.Close()
 						sc, br = nil, nil
 						continue
@@ -1863,11 +1875,17 @@ func copyFile(src, dst string) error {
 func connectDirectOnly(ctx context.Context, sess Session, token string, wantRange bool, debug bool) (net.Conn, string, error) {
 	ss := sess
 	ss.Relay = ""
+	if strings.HasPrefix(ss.Addr, "relay://") {
+		ss.Addr = ""
+	}
 	return connectToSession(ctx, ss, token, wantRange, debug)
 }
 
 func connectRelayOnly(ctx context.Context, sess Session, token string, wantRange bool, debug bool) (net.Conn, string, error) {
 	ss := sess
+	if ss.Relay == "" && strings.HasPrefix(ss.Addr, "relay://") {
+		ss.Relay = ss.Addr
+	}
 	ss.Addr = ""
 	ss.AltAddrs = nil
 	return connectToSession(ctx, ss, token, wantRange, debug)
@@ -2371,9 +2389,7 @@ func connectToSession(ctx context.Context, sess Session, token string, wantRange
 				if ip == nil || ip.IsLoopback() {
 					continue
 				}
-				if v4 := ip.To4(); v4 != nil {
-					selfIPs[v4.String()] = struct{}{}
-				}
+				selfIPs[ip.String()] = struct{}{}
 			}
 		}
 	}

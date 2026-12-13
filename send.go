@@ -534,7 +534,17 @@ func sendCmd(opts SendOptions) {
 	var revLoopMu sync.Mutex
 	revLoops := map[string]bool{}
 	go func() {
+		offers := make(map[string]bool)
 		for msg := range respCh {
+			if msg.ICE != nil {
+				if msg.Phase == "ice_offer" && !offers[msg.Author] {
+					offers[msg.Author] = true
+					startPeer(nostrCtx, nostrSK, msg.Author, sessionKey, msg.ICE, opts.Debug, nil, func(mode string, c net.Conn) {
+						validateConn(acceptedConn{conn: c, reader: bufio.NewReader(c), source: mode}, longToken, true)
+					})
+				}
+				continue
+			}
 			activityMu.Lock()
 			lastActivity = time.Now()
 			activityMu.Unlock()

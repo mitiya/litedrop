@@ -138,7 +138,7 @@ func autoSelectRelay(candidates []string) string {
 	return ""
 }
 
-const version = "0.6.21"
+const version = "0.7.2"
 
 func main() {
 	if len(os.Args) > 1 && os.Args[1] == "relay" {
@@ -177,7 +177,7 @@ func main() {
 	port := flag.Int("port", 0, "port to listen on (send/upload mode only; 0 = auto)")
 	relayFlag := flag.String("relay", "", "relay server address or comma-separated list (send mode only)")
 	outPath := flag.String("out", "", "output path or directory (recv/upload mode only)")
-	noNAT := flag.Bool("no-nat", false, "disable NAT-PMP/UPnP port mapping (send/upload mode only; for testing)")
+	noNAT := flag.Bool("no-nat", false, "disable PCP/NAT-PMP/UPnP port mapping (send/upload mode only; for testing)")
 	idleTimeout := flag.Int("idle", 0, "idle timeout in seconds before exit; 0 = never (send/upload mode only)")
 	modeFlag := flag.String("mode", "auto", "connection mode: auto, direct, reverse or relay (recv mode only)")
 	allFlag := flag.Bool("all", false, "when sending a whole drive, also send hidden system files/folders in its root (send mode only)")
