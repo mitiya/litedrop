@@ -420,6 +420,25 @@ func TestWebLiveProgress(t *testing.T) {
 	}
 }
 
+func TestWebStatusLineFormat(t *testing.T) {
+	old := colorEnabled
+	colorEnabled = false
+	defer func() { colorEnabled = old }()
+
+	ws := &webServer{srcSize: 100 << 20}
+	now := time.Now()
+	atomic.StoreInt64(&ws.live, 10<<20)
+	if got := ws.statusLine(now); !strings.HasPrefix(got, "[http] 10.0 MiB / 100.0 MiB (10.0%)") {
+		t.Fatalf("first sample = %q", got)
+	}
+	atomic.StoreInt64(&ws.live, 20<<20)
+	got := ws.statusLine(now.Add(time.Second))
+	want := "[http] 20.0 MiB / 100.0 MiB (20.0%)  10.0 MiB/s (83.9 Mbit/s)  ETA 8s"
+	if got != want {
+		t.Fatalf("second sample = %q, want %q", got, want)
+	}
+}
+
 func TestWebASCIIName(t *testing.T) {
 	for _, c := range []struct{ in, want string }{
 		{"report.zip", "report.zip"},
@@ -431,6 +450,26 @@ func TestWebASCIIName(t *testing.T) {
 		if got := webASCIIName(c.in); got != c.want {
 			t.Errorf("webASCIIName(%q) = %q, want %q", c.in, got, c.want)
 		}
+	}
+}
+
+func TestSplitLinks(t *testing.T) {
+	links := []webLink{
+		{"http://upnp/", "upnp"},
+		{"http://lan1/", "lan"},
+		{"http://lan2/", "lan"},
+		{"http://lan3/", "lan"},
+	}
+	shown, hidden := splitLinks(links, false)
+	if len(shown) != 2 || hidden != 2 {
+		t.Fatalf("shown=%d hidden=%d, want 2 and 2", len(shown), hidden)
+	}
+	if shown[0].Note != "upnp" || shown[1].URL != "http://lan1/" {
+		t.Fatalf("unexpected shown links: %+v", shown)
+	}
+	shown, hidden = splitLinks(links, true)
+	if len(shown) != 4 || hidden != 0 {
+		t.Fatalf("debug: shown=%d hidden=%d, want 4 and 0", len(shown), hidden)
 	}
 }
 

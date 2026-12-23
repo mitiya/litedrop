@@ -278,34 +278,44 @@ func hashFileConcurrent(r io.ReaderAt, size int64, stripe int64, workers int) (s
 // Without it, listeners on random ports are silently blocked (the "Allow
 // access" prompt nobody clicks on a server, or the Block rule it leaves when
 // cancelled), so direct/reverse fail even with a public IP and fall to relay.
-func ensureFirewallRule(debug bool) {
+func ensureFirewallRule(debug bool) string {
 	if runtime.GOOS != "windows" {
-		return
+		return ""
 	}
 	exe, err := os.Executable()
 	if err != nil {
-		return
+		return ""
 	}
 	name := "name=litedrop " + exe
 	if exec.Command("netsh", "advfirewall", "firewall", "show", "rule", name).Run() == nil {
-		return
+		return ""
 	}
 	// Drop auto-created Block rules for this exe first: Block beats Allow.
 	_ = exec.Command("netsh", "advfirewall", "firewall", "delete", "rule", "name=all", "dir=in", "program="+exe).Run()
 	out, err := exec.Command("netsh", "advfirewall", "firewall", "add", "rule", name,
 		"dir=in", "action=allow", "program="+exe, "protocol=TCP", "profile=any", "enable=yes").CombinedOutput()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "\nwarning: Windows Firewall may block incoming connections (direct mode will fall back to relay).\n"+
-			"run litedrop once as administrator, or run as admin:\n"+
-			"  netsh advfirewall firewall add rule name=\"litedrop %s\" dir=in action=allow program=\"%s\" protocol=TCP profile=any\n", exe, exe)
 		if debug {
 			log.Printf("[firewall] add rule failed: %v %s", err, strings.TrimSpace(string(out)))
 		}
-		return
+		return fmt.Sprintf("warning: Windows Firewall may block incoming connections (direct mode will fall back to relay).\n"+
+			"run litedrop once as administrator, or run as admin:\n"+
+			"  netsh advfirewall firewall add rule name=\"litedrop %s\" dir=in action=allow program=\"%s\" protocol=TCP profile=any", exe, exe)
 	}
 	if debug {
 		log.Printf("[firewall] added inbound allow rule for %s", exe)
 	}
+	return ""
+}
+
+// printFirewallWarning is printed after the startup blocks so the netsh hint
+// never interleaves with a spinner.
+func printFirewallWarning(w string) {
+	if w == "" {
+		return
+	}
+	fmt.Println()
+	fmt.Println(yellow("  " + strings.ReplaceAll(w, "\n", "\n  ")))
 }
 
 // chooseAdvertisedAddr replaces unspecified listen addresses with a concrete local IP.
@@ -516,7 +526,9 @@ func publicEgressIP() string {
 	return ""
 }
 
-// localIPv4Addrs returns the host's non-loopback IPv4 addresses, for LAN links.
+// localIPv4Addrs returns the host's non-loopback IPv4 addresses, for LAN
+// links, with the default-route address first (the one another machine on the
+// same real network is most likely to reach).
 func localIPv4Addrs() []string {
 	var out []string
 	ifaces, err := net.Interfaces()
@@ -545,6 +557,22 @@ func localIPv4Addrs() []string {
 			}
 			out = append(out, ip4.String())
 		}
+	}
+	// Dialing UDP only consults the routing table; no packet is sent.
+	if c, err := net.Dial("udp4", "192.0.2.1:9"); err == nil {
+		if ua, ok := c.LocalAddr().(*net.UDPAddr); ok {
+			if primary := ua.IP.To4(); primary != nil {
+				for i, ip := range out {
+					if ip == primary.String() {
+						if i > 0 {
+							out[0], out[i] = out[i], out[0]
+						}
+						break
+					}
+				}
+			}
+		}
+		c.Close()
 	}
 	return out
 }
@@ -1756,7 +1784,7 @@ func receiveChunksWithResume(sess Session, savePath string, debug bool, base *tr
 		// Every chunk was just SHA-256-compared with the sender's bytes: the
 		// whole-tree hash would only re-read both disks to confirm the same.
 		_ = os.Remove(metaPath)
-		fmt.Printf("\rall data already present and matches the sender — nothing downloaded\nsaved %s\n", savePath)
+		fmt.Printf("\rall data already present and matches the sender — nothing downloaded\n%s %s\n", green("saved"), savePath)
 		return nil
 	}
 	expected := sess.File.SHA256
@@ -1827,7 +1855,7 @@ func receiveChunksWithResume(sess Session, savePath string, debug bool, base *tr
 	}
 	if sess.File.IsDir {
 		_ = os.Remove(metaPath)
-		fmt.Printf("\rsaved %s%s\n", savePath, strings.Repeat(" ", 20))
+		fmt.Printf("\r%s %s%s\n", green("saved"), savePath, strings.Repeat(" ", 20))
 		return nil
 	}
 	if err := f.Close(); err != nil {
@@ -2002,10 +2030,10 @@ func (p *progressBar) printVal(done int64) {
 			resumeTag += fmt.Sprintf("  no data %ds, waiting for sender", int(idle.Seconds()))
 		}
 	}
-	line := fmt.Sprintf("\r[%s] %s / %s (%.1f%%)%s%s", p.label, humanBytes(done), humanBytes(p.total), pct, speedStr, resumeTag)
+	line := fmt.Sprintf("\r%s %s / %s (%.1f%%)%s", cyan("["+p.label+"]"), humanBytes(done), humanBytes(p.total), pct, dim(speedStr+resumeTag))
 	const minWidth = 80
-	if len(line) < minWidth {
-		line += strings.Repeat(" ", minWidth-len(line))
+	if visibleLen(line) < minWidth {
+		line += strings.Repeat(" ", minWidth-visibleLen(line))
 	}
 	outputMu.Lock()
 	fmt.Print(line)

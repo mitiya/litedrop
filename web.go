@@ -553,29 +553,34 @@ func (s *webServer) statusLine(now time.Time) string {
 		s.lastSample = time.Time{}
 		return ""
 	}
-	rate := ""
+	var speed float64
+	speedStr := ""
 	if !s.lastSample.IsZero() {
 		if dt := now.Sub(s.lastSample).Seconds(); dt > 0 {
 			if d := live - s.lastLive; d > 0 {
-				rate = fmt.Sprintf(", %s/s", humanBytes(int64(float64(d)/dt)))
+				speed = float64(d) / dt
+				speedStr = fmt.Sprintf("  %s/s (%.1f Mbit/s)", humanBytes(int64(speed)), speed*8/1e6)
 			}
 		}
 	}
 	s.lastSample, s.lastLive = now, live
 	total := s.payloadSize()
-	bar, pct := "", ""
 	if total > 0 && live <= total {
-		const cells = 24
-		filled := int(cells * live / total)
-		bar = "[" + strings.Repeat("=", filled)
-		if filled < cells {
-			bar += ">" + strings.Repeat(" ", cells-filled-1)
+		pct := float64(live) * 100 / float64(total)
+		tail := speedStr
+		if remaining := total - live; remaining > 0 && speed > 0 {
+			eta := time.Duration(float64(remaining)/speed) * time.Second
+			if eta < time.Minute {
+				tail += fmt.Sprintf("  ETA %ds", int(eta.Seconds()))
+			} else if eta < time.Hour {
+				tail += fmt.Sprintf("  ETA %dm%02ds", int(eta.Minutes()), int(eta.Seconds())%60)
+			} else {
+				tail += fmt.Sprintf("  ETA %dh%02dm", int(eta.Hours()), int(eta.Minutes())%60)
+			}
 		}
-		bar += "]"
-		pct = fmt.Sprintf(" %d%%", int(live*100/total))
-		return fmt.Sprintf("http: %s %s of %s%s%s", bar, humanBytes(live), humanBytes(total), pct, rate)
+		return fmt.Sprintf("%s %s / %s (%.1f%%)%s", cyan("[http]"), humanBytes(live), humanBytes(total), pct, dim(tail))
 	}
-	return fmt.Sprintf("http: %s%s", humanBytes(live), rate)
+	return fmt.Sprintf("%s %s%s", cyan("[http]"), humanBytes(live), dim(speedStr))
 }
 
 // countWriter tallies the bytes a response actually wrote so Live() can show
@@ -1009,42 +1014,59 @@ func webLinks(port int, token string, maps []portMapping) []webLink {
 	return out
 }
 
+// splitLinks prints every external link and one primary LAN link; the rest of
+// the LAN addresses (VPN, virtual adapters) collapse into a count unless debug
+// asks for all of them.
+func splitLinks(links []webLink, debug bool) (shown []webLink, hidden int) {
+	lanShown := false
+	for _, l := range links {
+		if l.Note == "lan" {
+			if debug || !lanShown {
+				shown = append(shown, l)
+				lanShown = true
+			} else {
+				hidden++
+			}
+			continue
+		}
+		shown = append(shown, l)
+	}
+	return shown, hidden
+}
+
 // printWebBlock prints the plain-HTTP fallback links next to the tokens. It is
 // called while nothing else is drawing, so plain fmt writes are safe here.
-func printWebBlock(ws *webServer, links []webLink) {
+func printWebBlock(ws *webServer, links []webLink, debug bool) {
 	if ws == nil || len(links) == 0 {
 		return
 	}
-	what := "directory (index + " + ws.layout.base + ".tar)"
-	if ws.root == "" {
-		what = "file"
+	fmt.Println("\n" + cyan("-- or receive in a browser / wget / curl --------------------"))
+	shown, hidden := splitLinks(links, debug)
+	for _, l := range shown {
+		fmt.Printf("  %s  %s\n", dim(fmt.Sprintf("%-7s", l.Note)), green(l.URL))
 	}
-	fmt.Printf("web (no litedrop needed, %s, %s):\n", what, humanBytes(ws.payloadSize()))
+	if hidden > 0 {
+		fmt.Printf("  %s\n", dim(fmt.Sprintf("+%d more lan addresses (use -debug to list)", hidden)))
+	}
+	target := links[0].URL
+	if ws.root != "" {
+		// The bare links above open the file listing; wget/curl need the
+		// archive URL, repeated under the directory's own name so wget saves
+		// it as "<dir>.tar" instead of "files.tar".
+		target += webEscapePath(ws.layout.base + ".tar")
+		fmt.Printf("  %s  %s\n", dim(fmt.Sprintf("%-7s", "tree")), green(target))
+	}
 	// The links carry only the capability code, so wget/curl (which name the
-	// saved file after the URL) need the flag that makes them read our
-	// Content-Disposition instead; a browser does that on its own.
-	if ws.root != "" {
-		// For a directory the bare links are the HTML listing, so the flags only
-		// make sense on the archive URL printed below.
-		fmt.Println("  wget/curl: add --content-disposition / -OJ to the whole tree link")
-	} else {
-		fmt.Println("  wget: wget -c --content-disposition <link>   (curl: curl -OJ <link>)")
-	}
-	for _, l := range links {
-		fmt.Printf("  %s   (%s)\n", l.URL, l.Note)
-	}
-	if ws.root != "" {
-		// The links above open the file listing; wget/curl on one of those would
-		// save an HTML page, so spell out the archive URL for a one-liner. The
-		// archive is also served under the directory's own name so wget names the
-		// downloaded file after the directory, not after "files.tar".
-		fmt.Printf("  whole tree: %s%s\n", links[0].URL, webEscapePath(ws.layout.base+".tar"))
-	}
+	// saved file after the URL) need the flag that reads our Content-Disposition;
+	// a browser does that on its own.
+	fmt.Printf("  wget -c --content-disposition \"%s\"\n", target)
+	fmt.Printf("  curl -OJ \"%s\"\n", target)
 	// Plain HTTP with no password: the capability path is the only protection.
-	fmt.Println("  plain http, no password: anyone who knows a link above can download it")
+	fmt.Println("  " + yellow("plain http, no password: anyone with a link above can download"))
+
 	// The first link is the best one (external when a port got mapped).
 	if qrText, err := renderTokenQR(links[0].URL); err == nil {
-		fmt.Println("web link qr:")
-		fmt.Print(qrText)
+		fmt.Println("\n  " + dim("QR (best web link):"))
+		fmt.Print(qr(qrText))
 	}
 }

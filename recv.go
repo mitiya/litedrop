@@ -56,10 +56,10 @@ func recvCmd(opts RecvOptions) {
 		log.Fatalf("invalid filename in token")
 	}
 
-	fmt.Printf("%s (%s)\n", sess.File.Name, humanBytes(sess.File.Size))
+	fmt.Printf("%s  %s  %s  %s  %s\n\n", bold("litedrop "+version), dim("|"), cyan("recv"), bold(sess.File.Name), dim(humanBytes(sess.File.Size)))
 	savePath := opts.OutPath
 	if savePath == "" {
-		fmt.Printf("save as (press enter to use '%s'): ", sess.File.Name)
+		fmt.Printf("save to [%s]: ", bold(sess.File.Name))
 		inp, _ := bufio.NewReader(os.Stdin).ReadString('\n')
 		inp = strings.TrimSpace(inp)
 		if inp == "" {
@@ -135,8 +135,9 @@ func recvCmd(opts RecvOptions) {
 	// Reverse mapping runs independently of direct TCP and ICE.
 	var reverseConns chan net.Conn
 	var revLn net.Listener
+	firewallWarn := ""
 	if sess.NostrPubKey != "" && (opts.Mode == "" || opts.Mode == transferModeReverse) {
-		ensureFirewallRule(opts.Debug)
+		firewallWarn = ensureFirewallRule(opts.Debug)
 		revLn, err = net.Listen("tcp", ":0")
 		if err == nil {
 			defer revLn.Close()
@@ -359,13 +360,14 @@ func recvCmd(opts RecvOptions) {
 		}
 	}
 	spinStop()
+	printFirewallWarning(firewallWarn)
 	for attempt := 1; ; attempt++ {
 		name := base.name
 		selected := upgrade.current()
 		if selected != nil {
 			name = selected.name
 		}
-		fmt.Printf("Transfer mode: %s\n", name)
+		fmt.Printf("%s %s\n", green("connected"), dim("("+name+")"))
 		err := receiveChunksWithResume(sess, savePath, opts.Debug, base, upgrade)
 		if err == nil {
 			return
@@ -376,7 +378,7 @@ func recvCmd(opts RecvOptions) {
 		if attempt >= 3 {
 			log.Fatalf("receive: %v (after %d attempts)", err, attempt)
 		}
-		fmt.Fprintf(os.Stderr, "\nreceive error: %v — retrying in 5s...\n", err)
+		fmt.Fprintf(os.Stderr, "\n%s\n", yellow(fmt.Sprintf("receive error: %v — retrying in 5s...", err)))
 		time.Sleep(5 * time.Second)
 	}
 }

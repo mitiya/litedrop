@@ -26,10 +26,6 @@ func sendCmd(opts SendOptions) {
 		os.Exit(2)
 	}
 
-	// Banner: makes it obvious which build produced this output (the HTTP
-	// progress line only exists since 0.6.13, and old senders keep running).
-	fmt.Printf("litedrop v%s\n", version)
-
 	// Status spinner — start immediately before any heavy work
 	var spinStop func()
 	spinStop = startSpinner("preparing", func() string {
@@ -87,6 +83,7 @@ func sendCmd(opts SendOptions) {
 		stDeviceID    string   // hex
 		stRelays      []string // addresses joined
 		stStartAccept func(ctx context.Context) <-chan net.Conn
+		firewallWarn  string
 		err           error
 	}
 	netCh := make(chan netResult, 1)
@@ -106,7 +103,7 @@ func sendCmd(opts SendOptions) {
 
 	// 2) Network setup in background (listener, NAT, relay, ST relay — all parallel)
 	go func() {
-		ensureFirewallRule(opts.Debug)
+		firewallWarn := ensureFirewallRule(opts.Debug)
 		ln, err := net.Listen("tcp", fmt.Sprintf(":%d", opts.Port))
 		if err != nil {
 			netCh <- netResult{err: fmt.Errorf("listen: %w", err)}
@@ -203,6 +200,7 @@ func sendCmd(opts SendOptions) {
 			stDeviceID:    stDeviceID,
 			stRelays:      stRelays,
 			stStartAccept: stStartAccept,
+			firewallWarn:  firewallWarn,
 		}
 	}()
 
@@ -347,6 +345,8 @@ func sendCmd(opts SendOptions) {
 		spinStop()
 	}
 
+	fmt.Printf("%s  %s  %s  %s  %s\n", bold("litedrop "+version), dim("|"), cyan("send"), bold(fm.Name), dim(humanBytes(fm.Size)))
+
 	wsStop := func() {}
 	webActive := func() int { return 0 }
 	var webSrv *webServer // wait loop reads it for the HTTP progress line
@@ -365,29 +365,34 @@ func sendCmd(opts SendOptions) {
 		}()
 	}
 
-	fmt.Printf("\nlitedrop -recv %s\n", longToken)
+	fmt.Println("\n" + cyan("-- receive with litedrop ------------------------------------"))
 
+	shortReady := false
 	if shortToken != "" {
-		fmt.Println()
 		shortSpinStop := startSpinner("preparing short token", nil)
 		res := <-shortCh
 		if shortSpinStop != nil {
 			shortSpinStop()
 		}
-		if res.err == nil {
-			fmt.Printf("litedrop -recv %s\n", shortToken)
+		shortReady = res.err == nil
+		if shortReady {
+			fmt.Printf("\n  short code  %s\n    %s\n", dim("(recommended, type or scan)"), green("litedrop -recv "+shortToken))
 			if qrText, qrErr := renderTokenQR(shortToken); qrErr == nil {
-				fmt.Println("short token qr:")
-				fmt.Print(qrText)
+				fmt.Println("\n  " + dim("QR (short code):"))
+				fmt.Print(qr(qrText))
 			} else if opts.Debug {
 				log.Printf("[send] qr generation failed: %v", qrErr)
 			}
 		} else {
-			fmt.Printf("short token not available (Nostr publish failed)\n")
+			fmt.Printf("\n  %s\n", yellow("short code unavailable (Nostr publish failed)"))
 			if opts.Debug {
 				log.Printf("[nostr] short token unavailable: %v", res.err)
 			}
 		}
+	}
+	if !shortReady {
+		// Full token is the fallback when the short code could not be published.
+		fmt.Printf("\n  %s\n    %s\n", dim("full token  (no Nostr lookup):"), green("litedrop -recv "+longToken))
 	}
 
 	// Collect the web fallback and print its links next to the tokens.
@@ -403,11 +408,18 @@ func sendCmd(opts SendOptions) {
 			wsStop = func() { ws.stop() }
 			webActive = ws.Active
 			defer func() { wsStop() }()
-			printWebBlock(ws, wr.links)
+			printWebBlock(ws, wr.links, opts.Debug)
 		}
 	}
-	fmt.Println()
-	fmt.Println("waiting...")
+	printFirewallWarning(nr.firewallWarn)
+	if opts.Debug && shortReady {
+		fmt.Printf("\n  %s\n    %s\n", dim("full token  (no Nostr lookup):"), dim("litedrop -recv "+longToken))
+	}
+	hint := "Ctrl+C exits"
+	if opts.IdleTimeout > 0 {
+		hint = "Enter resets idle, Ctrl+C exits"
+	}
+	fmt.Printf("\n%s  %s\n", magenta("waiting for receiver..."), dim("("+hint+")"))
 
 	if opts.Debug {
 		log.Printf("[send] addr=%s alt=%v relay=%s file=%s size=%d sha=%s", sess.Addr, sess.AltAddrs, sess.Relay, fm.Name, fm.Size, fm.SHA256)
@@ -752,7 +764,7 @@ func sendCmd(opts SendOptions) {
 	var countdownStart time.Time
 	showingCountdown := false
 	showingWeb := false
-	webServed := int64(-1) // totals already reported on their own line
+	webServed := int64(0) // totals already reported on their own line
 	for {
 		select {
 		case <-sigCh:
@@ -794,17 +806,13 @@ func sendCmd(opts SendOptions) {
 			served, reqs := webSrv.Stats()
 			st := webSrv.statusLine(time.Now())
 			if st != "" {
-				st = "\r" + st
-				const webPad = 80
-				if len(st) < webPad {
-					st += strings.Repeat(" ", webPad-len(st))
-				}
+				st = "\r" + padRight(st, 80)
 				outputMu.Lock()
 				fmt.Print(st)
 				outputMu.Unlock()
 				showingWeb = true
 				webServed = served
-			} else if showingWeb || served != webServed {
+			} else if showingWeb || (served > 0 && served != webServed) {
 				// Download finished (or was fast enough that no live sample was
 				// taken): report the totals once, then stay quiet until they change.
 				plural := "s"
@@ -843,13 +851,9 @@ func sendCmd(opts SendOptions) {
 				outputMu.Unlock()
 				break
 			}
-			line := fmt.Sprintf("\ridle, closing in %ds... (Enter to reset, Ctrl+C to exit)", int(remaining.Seconds()))
-			const padTo = 80
-			if len(line) < padTo {
-				line += strings.Repeat(" ", padTo-len(line))
-			}
+			line := padRight(fmt.Sprintf("\ridle: closing in %ds  (Enter resets, Ctrl+C exits)", int(remaining.Seconds())), 80)
 			outputMu.Lock()
-			fmt.Print(line)
+			fmt.Print(magenta(line))
 			outputMu.Unlock()
 		} else if showingCountdown && active > 0 {
 			outputMu.Lock()

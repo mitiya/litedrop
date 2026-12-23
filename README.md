@@ -35,17 +35,18 @@ Start litedrop on the computer that has the file.
 litedrop -send photo.jpg
 ```
 
-When the short token is available, the sender prints both receive commands. The QR code encodes the short token shown in the second command. The output below uses example tokens.
+When the short token is available, the sender prints the short receive command and its QR code. Pass `-debug` to also print the long token, which is printed automatically as a fallback when short-token publishing fails. The output below uses example tokens.
 
 ```text
-litedrop v0.6.21
+litedrop 0.7.3  |  send  photo.jpg  2.4 MiB
 
-litedrop -recv LONG_TOKEN
+-- receive with litedrop ------------------------------------
+  short code  (recommended, type or scan):
+    litedrop -recv 12345-67890-11111-22222
 
-litedrop -recv 12345-67890-11111-22222
-short token qr:
-█████████████████████████████████
-█████████████████████████████████
+  QR (short code):
+████████████████████████████████
+████████████████████████████████
 ████ ▄▄▄▄▄ █  ▀ ▄█▀ ▄█ ▄▄▄▄▄ ████
 ████ █   █ █▀▄▀█▀▄▄▄██ █   █ ████
 ████ █▄▄▄█ ██▄▄▀█▄▀█▀█ █▄▄▄█ ████
@@ -59,10 +60,10 @@ short token qr:
 ████ █   █ █▀▀█▄  ▀ ▄▄ ▄▄▀▀█ ████
 ████ █▄▄▄█ █▄  ▄▄▄███ ██▄ ▀▄▀████
 ████▄▄▄▄▄▄▄█▄▄▄█▄█▄██▄▄███▄█▄████
-█████████████████████████████████
+████████████████████████████████
 ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
 
-waiting...
+waiting for receiver...  (Ctrl+C exits)
 ```
 
 Keep the sender running. Copy the entire `litedrop -recv ...` line with the short token and paste it into the receiving computer's terminal. If you type the command yourself, replace `SHORT_TOKEN` with the printed token.
@@ -73,7 +74,7 @@ litedrop -recv SHORT_TOKEN
 
 Press Enter at the save prompt to use the original name. For unattended use, pass `-out "downloads/"` to save under the original name in that directory, or `-out "copy.jpg"` to choose a filename. A trailing slash tells litedrop to create the destination directory if needed.
 
-The sender also prints a long token. Use it with `-recv` if short-token publishing or lookup through Nostr fails. On a LAN, the long token can be used with `-mode direct` when the receiver can reach the sender.
+The sender prints the long token with `-debug`, or automatically when short-token publishing fails. Use it with `-recv` if short-token lookup through Nostr fails. On a LAN, the long token can be used with `-mode direct` when the receiver can reach the sender.
 
 ## Send a folder or resume a transfer
 
@@ -135,7 +136,7 @@ The receiver defaults to `-mode auto` and tries these paths in order.
 | `reverse` | The sender connects back to the receiver when the receiver has a reachable address and Nostr signaling succeeds. |
 | `relay` | Both sides connect to a relay. litedrop can use the public Syncthing relay pool or a configured litedrop relay. |
 
-Seeing `direct mode failed` followed by `Trying reverse mode...` is the normal fallback sequence. The receiver prints `Transfer mode:` when it starts a transfer. To force a particular path while diagnosing a connection, pass `-mode direct`, `-mode reverse`, or `-mode relay` to the receiver.
+The receiver tries the available paths automatically and prints `connected  (mode)` when it starts a transfer; a failed attempt is retried with `receive error: ... — retrying in 5s...` on stderr. To force a particular path while diagnosing a connection, pass `-mode direct`, `-mode reverse`, or `-mode relay` to the receiver.
 
 ### Use your own relay
 

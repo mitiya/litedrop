@@ -244,19 +244,22 @@ func (c *countingUploadReader) Read(p []byte) (int, error) {
 
 // printUploadBlock prints the upload links (and a QR for the best one). It is
 // called while nothing else is drawing, so plain fmt writes are safe here.
-func printUploadBlock(links []webLink) {
+func printUploadBlock(links []webLink, debug bool) {
 	if len(links) == 0 {
 		return
 	}
-	fmt.Println("upload links (browser form):")
-	for _, l := range links {
-		fmt.Printf("  %s   (%s)\n", l.URL, l.Note)
+	shown, hidden := splitLinks(links, debug)
+	for _, l := range shown {
+		fmt.Printf("  %s  %s\n", dim(fmt.Sprintf("%-7s", l.Note)), green(l.URL))
 	}
-	fmt.Printf("curl example: curl -# -F \"file=@NAME\" \"%s\"\n", links[0].URL)
-	fmt.Println("  plain http, no password: anyone with a link above can upload files here")
+	if hidden > 0 {
+		fmt.Printf("  %s\n", dim(fmt.Sprintf("+%d more lan addresses (use -debug to list)", hidden)))
+	}
+	fmt.Printf("  %s  %s\n", dim(fmt.Sprintf("%-7s", "curl")), dim(fmt.Sprintf("curl -# -F \"file=@NAME\" \"%s\"", links[0].URL)))
+	fmt.Println("  " + yellow("plain http, no password: anyone with a link above can upload files here"))
 	if qrText, err := renderTokenQR(links[0].URL); err == nil {
-		fmt.Println("upload link qr:")
-		fmt.Print(qrText)
+		fmt.Println("\n  " + dim("QR (best link):"))
+		fmt.Print(qr(qrText))
 	}
 }
 
@@ -270,8 +273,6 @@ type mappingResult struct {
 // uploadCmd runs the upload-server workflow: bind a port, open gateway
 // mappings when possible, serve the form, and wait for POSTs.
 func uploadCmd(opts UploadOptions) {
-	fmt.Printf("litedrop v%s\n", version)
-
 	dir := strings.TrimSpace(opts.OutPath)
 	if dir == "" {
 		wd, err := os.Getwd()
@@ -309,13 +310,13 @@ func uploadCmd(opts UploadOptions) {
 	}
 	ws.serveOn(ln)
 
-	fmt.Printf("save dir: %s\n", dir)
-	fmt.Printf("http://127.0.0.1:%d/%s/   (local)\n", port, seg)
+	fmt.Printf("%s  %s  %s  %s  %s\n\n", bold("litedrop "+version), dim("|"), cyan("upload"), dim("->"), bold(dir))
+	fmt.Printf("  %s  %s\n", dim(fmt.Sprintf("%-7s", "local")), green(fmt.Sprintf("http://127.0.0.1:%d/%s/", port, seg)))
 
 	// Gateway mapping can take ~13s when no gateway answers (NAT-PMP timeout +
 	// UPnP scan); run it in the background with a spinner so the server is
 	// usable and its local link is printed right away.
-	ensureFirewallRule(opts.Debug)
+	firewallWarn := ensureFirewallRule(opts.Debug)
 	mapsCh := make(chan mappingResult, 1)
 	go func() {
 		m, rel := discoverPortMappings(port, opts.Debug, opts.NoNAT)
@@ -333,11 +334,16 @@ func uploadCmd(opts UploadOptions) {
 	}
 
 	if links := webLinks(port, ws.token, res.maps); len(links) > 0 {
-		printUploadBlock(links)
+		printUploadBlock(links, opts.Debug)
 	} else {
-		fmt.Println("(no external mapping found: use the local link shown above)")
+		fmt.Println("  " + dim("(no external mapping found: use the local link shown above)"))
 	}
-	fmt.Println("waiting for uploads... (Ctrl+C to exit)")
+	printFirewallWarning(firewallWarn)
+	hint := "Ctrl+C exits"
+	if opts.IdleTimeout > 0 {
+		hint = "Enter resets idle, Ctrl+C exits"
+	}
+	fmt.Printf("\n%s  %s\n", magenta("waiting for uploads..."), dim("("+hint+")"))
 
 	// Handle Ctrl+C for graceful shutdown
 	sigCh := make(chan os.Signal, 1)
@@ -399,13 +405,8 @@ func uploadCmd(opts UploadOptions) {
 		// (a console QuickEdit click would stall the write, like everywhere
 		// else in this program).
 		if st := ws.statusLine(time.Now()); st != "" {
-			st = "\r" + st
-			const pad = 80
-			if len(st) < pad {
-				st += strings.Repeat(" ", pad-len(st))
-			}
 			outputMu.Lock()
-			fmt.Print(st)
+			fmt.Print("\r" + padRight(st, 80))
 			outputMu.Unlock()
 			showingStatus = true
 		} else if showingStatus {
@@ -436,13 +437,9 @@ func uploadCmd(opts UploadOptions) {
 				printUploadSummary(ws)
 				return
 			}
-			line := fmt.Sprintf("\ridle, closing in %ds... (Enter to reset, Ctrl+C to exit)", int(remaining.Seconds()))
-			const padTo = 80
-			if len(line) < padTo {
-				line += strings.Repeat(" ", padTo-len(line))
-			}
+			line := padRight(fmt.Sprintf("\ridle: closing in %ds  (Enter resets, Ctrl+C exits)", int(remaining.Seconds())), 80)
 			outputMu.Lock()
-			fmt.Print(line)
+			fmt.Print(magenta(line))
 			outputMu.Unlock()
 		} else if showingCountdown && active > 0 {
 			outputMu.Lock()
