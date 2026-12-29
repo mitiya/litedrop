@@ -308,14 +308,20 @@ func ensureFirewallRule(debug bool) string {
 	return ""
 }
 
-// printFirewallWarning is printed after the startup blocks so the netsh hint
-// never interleaves with a spinner.
-func printFirewallWarning(w string) {
-	if w == "" {
+// printStartupWarnings is printed after the startup blocks so warnings never
+// interleave with a spinner.
+func printStartupWarnings(firewallWarn string) {
+	dnsNote := dnsNoticeText()
+	if firewallWarn == "" && dnsNote == "" {
 		return
 	}
 	fmt.Println()
-	fmt.Println(yellow("  " + strings.ReplaceAll(w, "\n", "\n  ")))
+	if firewallWarn != "" {
+		fmt.Println(yellow("  " + strings.ReplaceAll(firewallWarn, "\n", "\n  ")))
+	}
+	if dnsNote != "" {
+		fmt.Println(yellow("  " + dnsNote))
+	}
 }
 
 // chooseAdvertisedAddr replaces unspecified listen addresses with a concrete local IP.
@@ -2452,7 +2458,7 @@ func connectToSession(ctx context.Context, sess Session, token string, wantRange
 	defer cancel()
 	tryDirect := func(addr string) {
 		dialer := net.Dialer{Timeout: 4 * time.Second}
-		c, err := dialer.DialContext(connCtx, "tcp", addr)
+		c, err := dialContextFallback(connCtx, &dialer, "tcp", addr)
 		if err != nil {
 			results <- result{err: err}
 			return
@@ -2498,7 +2504,7 @@ func connectToSession(ctx context.Context, sess Session, token string, wantRange
 			relayHost := parts[2]
 			id := parts[3]
 			dialer := net.Dialer{Timeout: 10 * time.Second}
-			rc, err := dialer.DialContext(connCtx, "tcp", relayHost)
+			rc, err := dialContextFallback(connCtx, &dialer, "tcp", relayHost)
 			if err != nil {
 				results <- result{err: err}
 				return

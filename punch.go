@@ -86,7 +86,7 @@ func gatherTCP(ctx context.Context, debug bool) *tcpMapping {
 			break
 		}
 		try, cancel := context.WithTimeout(ctx, 1100*time.Millisecond)
-		c, err := d.DialContext(try, "tcp4", host)
+		c, err := dialContextFallback(try, &d, "tcp4", host)
 		if err == nil {
 			deadline, _ := try.Deadline()
 			c.SetDeadline(deadline)

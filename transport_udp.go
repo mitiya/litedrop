@@ -200,6 +200,13 @@ func runPeer(parent context.Context, sk, peer string, key []byte, offer *iceSign
 		if err != nil {
 			return err
 		}
+		// ICE resolves the URI host itself, so pre-resolve it through our
+		// fallback resolver first.
+		if host := u.Host; net.ParseIP(host) == nil {
+			if ips, lerr := lookupHost(ctx, host); lerr == nil && len(ips) > 0 {
+				u.Host = ips[0].String()
+			}
+		}
 		cfg.Urls = append(cfg.Urls, u)
 	}
 	a, err := ice.NewAgent(&cfg)

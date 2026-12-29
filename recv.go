@@ -360,7 +360,7 @@ func recvCmd(opts RecvOptions) {
 		}
 	}
 	spinStop()
-	printFirewallWarning(firewallWarn)
+	printStartupWarnings(firewallWarn)
 	for attempt := 1; ; attempt++ {
 		name := base.name
 		selected := upgrade.current()

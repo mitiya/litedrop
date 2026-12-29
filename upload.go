@@ -338,7 +338,7 @@ func uploadCmd(opts UploadOptions) {
 	} else {
 		fmt.Println("  " + dim("(no external mapping found: use the local link shown above)"))
 	}
-	printFirewallWarning(firewallWarn)
+	printStartupWarnings(firewallWarn)
 	hint := "Ctrl+C exits"
 	if opts.IdleTimeout > 0 {
 		hint = "Enter resets idle, Ctrl+C exits"

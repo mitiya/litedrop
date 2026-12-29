@@ -256,7 +256,7 @@ func stFetchRelayPool(ctx context.Context, debug bool) ([]string, error) {
 // stTestRelay checks if a relay is reachable and not full.
 func stTestRelay(ctx context.Context, addr string, cert tls.Certificate) error {
 	dialer := &net.Dialer{Timeout: 5 * time.Second}
-	rawConn, err := dialer.DialContext(ctx, "tcp", addr)
+	rawConn, err := dialContextFallback(ctx, dialer, "tcp", addr)
 	if err != nil {
 		return err
 	}
@@ -359,7 +359,7 @@ func stRelayJoin(ctx context.Context, relayAddr string, cert tls.Certificate, de
 
 func stRelayJoinLoop(ctx context.Context, relayAddr string, cert tls.Certificate, ch chan<- net.Conn, debug bool) error {
 	dialer := &net.Dialer{Timeout: 10 * time.Second}
-	rawConn, err := dialer.DialContext(ctx, "tcp", relayAddr)
+	rawConn, err := dialContextFallback(ctx, dialer, "tcp", relayAddr)
 	if err != nil {
 		return err
 	}
@@ -518,7 +518,7 @@ func stRelayDial(ctx context.Context, relayAddr string, deviceID [32]byte, cert 
 		log.Printf("[st-relay] dialing relay %s for device %x...", relayAddr, deviceID[:8])
 	}
 	dialer := &net.Dialer{Timeout: 10 * time.Second}
-	rawConn, err := dialer.DialContext(ctx, "tcp", relayAddr)
+	rawConn, err := dialContextFallback(ctx, dialer, "tcp", relayAddr)
 	if err != nil {
 		return nil, err
 	}
@@ -598,7 +598,7 @@ func stJoinSession(ctx context.Context, relayAddr string, inv stSessionInvitatio
 	addr := net.JoinHostPort(ip.String(), strconv.Itoa(int(inv.Port)))
 
 	dialer := &net.Dialer{Timeout: 10 * time.Second}
-	conn, err := dialer.DialContext(ctx, "tcp", addr)
+	conn, err := dialContextFallback(ctx, dialer, "tcp", addr)
 	if err != nil {
 		return nil, fmt.Errorf("session dial %s: %w", addr, err)
 	}

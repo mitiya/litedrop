@@ -411,7 +411,7 @@ func sendCmd(opts SendOptions) {
 			printWebBlock(ws, wr.links, opts.Debug)
 		}
 	}
-	printFirewallWarning(nr.firewallWarn)
+	printStartupWarnings(nr.firewallWarn)
 	if opts.Debug && shortReady {
 		fmt.Printf("\n  %s\n    %s\n", dim("full token  (no Nostr lookup):"), dim("litedrop -recv "+longToken))
 	}
@@ -584,7 +584,7 @@ func sendCmd(opts SendOptions) {
 					if opts.Debug {
 						log.Printf("[send] nostr: probing %s", addr)
 					}
-					probe, err := net.DialTimeout("tcp", addr, 10*time.Second)
+					probe, err := dialTimeoutFallback("tcp", addr, 10*time.Second)
 					if err != nil {
 						if opts.Debug {
 							log.Printf("[send] nostr: probe %s failed: %v", addr, err)
@@ -622,7 +622,7 @@ func sendCmd(opts SendOptions) {
 						errCh := make(chan error, batch)
 						for n := 0; n < batch; n++ {
 							go func() {
-								c, err := net.DialTimeout("tcp", addr, 10*time.Second)
+								c, err := dialTimeoutFallback("tcp", addr, 10*time.Second)
 								if err != nil {
 									errCh <- err
 									return
@@ -657,7 +657,7 @@ func sendCmd(opts SendOptions) {
 		// Re-register on relay after each connection is served so multiple receivers can use relay
 		go func() {
 			for {
-				rc, err := net.Dial("tcp", relayAddr)
+				rc, err := dialTimeoutFallback("tcp", relayAddr, 10*time.Second)
 				if err != nil {
 					if opts.Debug {
 						log.Printf("[send] relay dial failed: %v", err)

@@ -121,7 +121,7 @@ var defaultRelays = []string{}
 
 func autoSelectRelay(candidates []string) string {
 	for _, r := range candidates {
-		conn, err := net.DialTimeout("tcp", r, 500*time.Millisecond)
+		conn, err := dialTimeoutFallback("tcp", r, 500*time.Millisecond)
 		if err != nil {
 			continue
 		}
@@ -138,9 +138,10 @@ func autoSelectRelay(candidates []string) string {
 	return ""
 }
 
-const version = "0.7.3"
+const version = "0.7.4"
 
 func main() {
+	installFallbackDNS()
 	if len(os.Args) > 1 && os.Args[1] == "relay" {
 		relayCmd(os.Args[2:])
 		return

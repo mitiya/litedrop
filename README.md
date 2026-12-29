@@ -38,7 +38,7 @@ litedrop -send photo.jpg
 When the short token is available, the sender prints the short receive command and its QR code. Pass `-debug` to also print the long token, which is printed automatically as a fallback when short-token publishing fails. The output below uses example tokens.
 
 ```text
-litedrop 0.7.3  |  send  photo.jpg  2.4 MiB
+litedrop 0.7.4  |  send  photo.jpg  2.4 MiB
 
 -- receive with litedrop ------------------------------------
   short code  (recommended, type or scan):
@@ -127,6 +127,8 @@ curl -F "file=@report.pdf" "http://receiver.example.net:8080/UPLOAD_TOKEN/"
 Press Ctrl+C on the receiving computer to stop accepting uploads. Both browser modes use plain HTTP. Use them on a trusted network and share each link only with its intended recipients. Anyone who can reach the URL can use it to download or upload, depending on the mode.
 
 ## Connect across different networks
+
+litedrop resolves hostnames through the operating system first. If the system resolver fails or times out, it falls back to public DNS resolvers (9.9.9.9, 208.67.222.222, 1.1.1.1, and DNS-over-HTTPS on 1.1.1.1) and, as a last resort, to built-in addresses for its default public relays and STUN servers.
 
 The receiver defaults to `-mode auto` and tries these paths in order.
 
